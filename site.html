@@ -1,0 +1,16 @@
+<!doctype html><html lang='pt-BR'><head><meta charset='utf-8'><meta name='viewport' content='width=device-width,initial-scale=1'><title>Lenda dos Sete Mares</title><style>
+:root{--bg:#0b1624;--card:#12243a;--ink:#e8f0fa;--mut:#8fa6c2;--acc:#ffd24a;--line:#22405f}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.55 system-ui,Segoe UI,sans-serif}
+a{color:var(--acc)}header{padding:28px 16px;text-align:center;background:linear-gradient(#10304f,#0b1624)}
+h1{margin:0;font-size:30px}h2{margin:34px 0 10px;border-bottom:2px solid var(--line);padding-bottom:6px;color:var(--acc)}
+.wrap{max-width:980px;margin:auto;padding:0 16px 60px}nav{display:flex;flex-wrap:wrap;gap:6px;justify-content:center;margin-top:14px}
+nav a{background:var(--card);border:1px solid var(--line);padding:4px 10px;border-radius:14px;text-decoration:none;font-size:14px;color:var(--ink)}
+table{width:100%;border-collapse:collapse;margin:8px 0;font-size:14px;display:block;overflow-x:auto}th,td{border:1px solid var(--line);padding:6px 8px;text-align:left}th{background:var(--card)}
+.card{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:10px 14px;margin:8px 0}.pill{background:#3a2a5a;border-radius:8px;padding:1px 7px;font-size:12px}
+.warn{border-left:4px solid #ff8a2a;background:#2a1c10}kbd{background:#1c3250;border:1px solid var(--line);border-bottom-width:2px;border-radius:4px;padding:0 6px;font-size:13px}
+</style><style>.hero{padding:70px 16px;text-align:center}.btn{display:inline-block;margin:8px;padding:14px 30px;border-radius:30px;background:var(--acc);color:#222;font-weight:700;text-decoration:none}.btn.alt{background:var(--card);color:var(--ink);border:1px solid var(--line)}</style></head><body>
+<div class='hero'><h1 style='font-size:44px'>⚓ Lenda dos Sete Mares</h1><p style='color:var(--mut)'>RPG de piratas no navegador: explore ilhas, enfrente chefes, monte sua tripulação e duele com outros jogadores.</p>
+<a class='btn' href='/jogo'>▶ Jogar</a><a class='btn alt' href='/wiki'>📖 Wiki</a><p id='on' style='color:var(--mut)'></p></div>
+<div class='wrap'><h2>Como jogar com amigos</h2><ol><li>Clique em Jogar e crie sua conta.</li><li>Abra o painel de jogadores (<kbd>P</kbd>) e conecte ao servidor.</li><li>Convide amigos para sua tripulação; ligue o PvP com <kbd>O</kbd> fora da vila (nível 6+). Do Mar Dimensional ao Raid, tem muito o que explorar.</li></ol>
+<p>Funciona no PC e no celular.</p></div>
+<script>fetch('/status').then(r=>r.json()).then(j=>{var n=j.players??j.online;if(n!=null)document.getElementById('on').textContent='🟢 '+n+' jogador(es) online'}).catch(()=>{})</script></body></html>
