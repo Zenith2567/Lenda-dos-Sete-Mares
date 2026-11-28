@@ -1,0 +1,446 @@
+#!/usr/bin/env node
+/* Servidor multiplayer — Lenda dos Sete Mares
+ * Sem dependências: só precisa do Node.js 16+.
+ *   node servidor.js            (porta 3000)
+ *   PORT=8080 node servidor.js
+ * Serve o jogo em http://SEU-IP:PORTA/ e aceita WebSocket na mesma porta.
+ */
+const http=require("http"),crypto=require("crypto"),fs=require("fs"),path=require("path"),os=require("os");
+const PORT=Number(process.env.PORT)||3000;
+const HTML=process.env.GAME||path.join(__dirname,"lenda_dos_sete_mares.html");
+const SITE=path.join(__dirname,"site.html"),WIKI=path.join(__dirname,"wiki.html");
+const NEWBIE_LV=5;
+const MAX_PLAYERS=Number(process.env.MAX)||16;
+
+/* ---------- WebSocket mínimo (RFC 6455) ---------- */
+const GUID="258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
+function frame(str){
+ const p=Buffer.from(str,"utf8"),n=p.length;let h;
+ if(n<126)h=Buffer.from([0x81,n]);
+ else if(n<65536){h=Buffer.alloc(4);h[0]=0x81;h[1]=126;h.writeUInt16BE(n,2)}
+ else{h=Buffer.alloc(10);h[0]=0x81;h[1]=127;h.writeBigUInt64BE(BigInt(n),2)}
+ return Buffer.concat([h,p]);
+}
+class Conn{
+ constructor(sock){this.sock=sock;this.buf=Buffer.alloc(0);this.frag=null;this.alive=true;this.onmsg=()=>{};this.onclose=()=>{};
+  sock.on("data",d=>this.data(d));sock.on("close",()=>this.close());sock.on("error",()=>this.close());sock.setNoDelay(true)}
+ send(o){if(!this.alive)return;try{this.sock.write(frame(JSON.stringify(o)))}catch(e){}}
+ close(){if(!this.alive)return;this.alive=false;try{this.sock.destroy()}catch(e){}this.onclose()}
+ data(d){
+  this.buf=Buffer.concat([this.buf,d]);
+  if(this.buf.length>1<<20){this.close();return}
+  for(;;){
+   const b=this.buf;if(b.length<2)return;
+   const fin=!!(b[0]&0x80),op=b[0]&15,masked=!!(b[1]&0x80);let len=b[1]&127,off=2;
+   if(len===126){if(b.length<4)return;len=b.readUInt16BE(2);off=4}
+   else if(len===127){if(b.length<10)return;len=Number(b.readBigUInt64BE(2));off=10}
+   if(len>65536){this.close();return}
+   if(!masked){this.close();return}
+   if(b.length<off+4+len)return;
+   const mask=b.slice(off,off+4);let pl=Buffer.from(b.slice(off+4,off+4+len));
+   for(let i=0;i<pl.length;i++)pl[i]^=mask[i&3];
+   this.buf=b.slice(off+4+len);
+   if(op===8){this.close();return}
+   if(op===9){try{this.sock.write(Buffer.concat([Buffer.from([0x8A,pl.length]),pl]))}catch(e){}continue}
+   if(op===1||op===0){
+    this.frag=op===1?pl:Buffer.concat([this.frag||Buffer.alloc(0),pl]);
+    if(fin){const s=this.frag.toString("utf8");this.frag=null;let o=null;try{o=JSON.parse(s)}catch(e){}if(o&&typeof o==="object")this.onmsg(o)}
+   }
+  }
+ }
+}
+
+/* ---------- salas, jogadores, trocas ---------- */
+const players=new Map(); // id -> {id,c,room,name,race,tool,level,region,x,y,face,hp,mhp,trade}
+let nextId=1;
+const trades=new Map();  // tid -> sessão
+const clean=(s,n)=>String(s==null?"":s).replace(/[<>&"'`]/g,"").slice(0,n);
+const num=(v,a,b,d)=>{v=Number(v);return Number.isFinite(v)?Math.min(b,Math.max(a,v)):d};
+function pub(p){return {id:p.id,name:p.name,race:p.race,tool:p.tool,level:p.level,region:p.region,x:p.x,y:p.y,face:p.face,hp:p.hp,mhp:p.mhp,pvp:p.pvp?1:0,ctag:ctag(p)}}
+function inRoom(p,f){players.forEach(o=>{if(o!==p&&o.room===p.room)f(o)})}
+const crews=new Map();let nextCrew=1;
+const MAX_CREW=8,SAFE_REGIONS=["village"];
+function ctag(p){const c=p.crew&&crews.get(p.crew);return c?c.tag:""}
+function crewView(c){return {id:c.id,name:c.name,tag:c.tag,leader:c.leader,members:[...c.members].map(i=>{const q=players.get(i);return {id:i,name:q?q.name:"?"}})}}
+function crewPush(c){c.members.forEach(i=>sendTo(i,{t:"crew",crew:crewView(c)}))}
+function crewTagAll(p){inRoom(p,o=>o.c.send({t:"ctag",id:p.id,tag:ctag(p)}));p.c.send({t:"ctag",id:p.id,tag:ctag(p)})}
+function crewLeave(p,why){
+ const c=p.crew&&crews.get(p.crew);p.crew=0;
+ if(!c)return;
+ c.members.delete(p.id);
+ if(!c.members.size){crews.delete(c.id)}
+ else{
+  if(c.leader===p.id)c.leader=[...c.members][0];
+  c.members.forEach(i=>sendTo(i,{t:"cmsg",msg:(why||p.name+" saiu da tripulação.")}));crewPush(c);
+ }
+ sendTo(p.id,{t:"crew",crew:null});crewTagAll(p);
+}
+function sameCrew(a,b){return a.crew&&a.crew===b.crew}
+function sendTo(id,o){const p=players.get(id);if(p)p.c.send(o)}
+
+function endTrade(tid,why){
+ const t=trades.get(tid);if(!t)return;trades.delete(tid);
+ [t.a,t.b].forEach(id=>{const p=players.get(id);if(p){p.trade=null;p.c.send({t:"tend",why:why||"Troca cancelada."})}});
+}
+function validOffer(o){
+ if(!o||typeof o!=="object")return null;
+ const items=(Array.isArray(o.items)?o.items:[]).slice(0,6).filter(it=>it&&typeof it==="object"&&JSON.stringify(it).length<3000);
+ return {items,gold:Math.floor(num(o.gold,0,1e9,0))};
+}
+
+/* ---------- monstros compartilhados + chefe mundial (v13) ---------- */
+const shared=new Map();          // sala|chave -> {f,dmg,last,deadAt}
+const KEYRE=/^[a-z0-9_]{2,24}:(m\d{1,4}|boss)$/;
+const MIN_CONTRIB=0.015;         // 1,5% da vida do monstro já conta como ajuda
+const monRespawn=k=>/:boss$/.test(k)?300000:90000;
+function sendRegion(p,o){players.forEach(q=>{if(q.room===p.room&&q.region===p.region)q.c.send(o)})}
+function bucket(p,per,cap){const now=Date.now();p.mb=Math.min(cap,(p.mb===undefined?cap:p.mb)+((now-(p.mbT||now))/1000)*per);p.mbT=now;if(p.mb<1)return false;p.mb-=1;return true}
+function mdmg(p,m){
+ const k=String(m.k||"").slice(0,40),f=num(m.f,0,1,0);
+ if(!(f>0)||!bucket(p,12,30))return;
+ if(/:world$/.test(k))return wbHit(p,f);
+ if(!KEYRE.test(k)||k.split(":")[0]!==p.region||SAFE_REGIONS.includes(p.region))return;
+ const now=Date.now(),key=p.room+"|"+k;let s=shared.get(key);
+ if(s&&s.deadAt){if(now<s.deadAt+monRespawn(k)-3000)return;shared.delete(key);s=null}
+ if(!s){s={f:1,dmg:new Map(),last:now,deadAt:0};shared.set(key,s)}
+ s.last=now;const real=Math.min(f,s.f);s.f=Math.max(0,s.f-f);
+ s.dmg.set(p.id,(s.dmg.get(p.id)||0)+real);
+ sendRegion(p,{t:"mhp",k,f:s.f,by:p.id,d:real});
+ if(s.f<=0){
+  s.deadAt=now;
+  const helpers=[...s.dmg.entries()].filter(([id,d])=>d>=MIN_CONTRIB&&players.get(id)&&players.get(id).room===p.room&&players.get(id).region===p.region).map(e=>e[0]);
+  const n=helpers.length;
+  players.forEach(q=>{
+   if(q.room!==p.room||q.region!==p.region)return;
+   if(helpers.includes(q.id))q.c.send({t:"mkill",k,n});
+   else q.c.send({t:"mdead",k,by:p.name});
+  });
+ }
+}
+const WB_REGIONS=["forest","mountain","volcano","ruins","abyss","celestial","tempest_island","leviathan_island","dragon_island"];
+const WB_NAMES=["Colosso das Marés","Titã Esquecido","Hidra Ancestral","Fênix Sombria","Golem do Fim dos Tempos"];
+const WB_PERIOD=Math.max(2,Number(process.env.WB_PERIOD_MIN)||60)*60000,WB_DUR=Math.min(15*60000,WB_PERIOD/2);
+const WB={on:false,region:"",name:"",maxHp:0,f:1,dmg:new Map(),ends:0,cycle:-1,sent:0};
+function wbInfo(){return {t:"wb",on:WB.on?1:0,region:WB.region,name:WB.name,maxHp:WB.maxHp,f:WB.f,ends:WB.ends,top:wbTop()}}
+function wbTop(){return [...WB.dmg.entries()].sort((a,b)=>b[1].d-a[1].d).slice(0,5).map(([id,o])=>({name:o.name,pct:Math.round(o.d*1000)/10}))}
+function wbStart(cycle){
+ WB.on=true;WB.cycle=cycle;WB.region=WB_REGIONS[Math.floor(cycle/WB_PERIOD)%WB_REGIONS.length];WB.name=WB_NAMES[Math.floor(cycle/WB_PERIOD)%WB_NAMES.length];
+ WB.maxHp=40000+40000*Math.min(16,Math.max(1,players.size));WB.f=1;WB.dmg=new Map();WB.ends=Date.now()+WB_DUR;
+ players.forEach(q=>q.c.send(wbInfo()));console.log("🌩️ Chefe mundial:",WB.name,"em",WB.region);
+}
+function wbHit(p,f){
+ if(!WB.on||p.region!==WB.region)return;
+ const real=Math.min(f,WB.f);WB.f=Math.max(0,WB.f-f);
+ const o=WB.dmg.get(p.id)||{name:p.name,d:0};o.d+=real;o.name=p.name;WB.dmg.set(p.id,o);
+ players.forEach(q=>{if(q.region===WB.region)q.c.send({t:"mhp",k:WB.region+":world",f:WB.f,by:p.id,d:real})});
+ if(WB.f<=0)wbEnd(true);
+}
+function wbEnd(win){
+ if(!WB.on)return;WB.on=false;
+ const top=wbTop();
+ players.forEach(q=>{
+  const o=WB.dmg.get(q.id);
+  q.c.send({t:"wbend",win:win?1:0,top,name:WB.name});
+  if(o&&o.d>=0.005){
+   const rank=[...WB.dmg.entries()].sort((a,b)=>b[1].d-a[1].d).findIndex(e=>e[0]===q.id)+1;
+   q.c.send({t:"wbr",win:win?1:0,rank,share:Math.round(o.d*1000)/1000});
+  }
+ });
+ console.log("🌩️ Chefe mundial terminou:",win?"derrotado":"escapou");
+ WB.dmg=new Map();
+}
+setInterval(()=>{
+ const now=Date.now(),cyc=Math.floor(now/WB_PERIOD)*WB_PERIOD;
+ if(WB.on){
+  if(now>=WB.ends)wbEnd(false);
+  else if(now-WB.sent>2500){WB.sent=now;players.forEach(q=>q.c.send({t:"wbhp",f:WB.f,top:wbTop()}))}
+ }else if(players.size>0&&WB.cycle!==cyc&&now-cyc<WB_DUR)wbStart(cyc);
+ shared.forEach((s,key)=>{
+  if(s.deadAt){if(now>s.deadAt+monRespawn(key.split("|")[1])+5000)shared.delete(key)}
+  else if(now-s.last>20000){
+   shared.delete(key);const i=key.indexOf("|"),room=key.slice(0,i),k=key.slice(i+1);
+   players.forEach(q=>{if(q.room===room&&q.region===k.split(":")[0])q.c.send({t:"mhp",k,f:1,by:0,d:0})});
+  }
+ });
+},1000);
+
+/* ---------- ranking ---------- */
+const weekId=()=>Math.floor((Date.now()/864e5+3)/7);
+let rkCache={t:0,d:null};
+async function ranking(){
+ if(rkCache.d&&Date.now()-rkCache.t<60000)return rkCache.d;
+ let rows=[];
+ if(pool){
+  const r=await pool.query("SELECT name,level,data->'P'->>'type' AS race,data->'P'->'wk' AS wk FROM game_saves WHERE updated_at>now()-interval '45 days' ORDER BY level DESC LIMIT 500");
+  rows=r.rows;
+ }else rows=Object.values(mem.saves).map(x=>({name:x.name,level:x.level,race:x.data&&x.data.P&&x.data.P.type,wk:x.data&&x.data.P&&x.data.P.wk}));
+ const wid=weekId(),n0=v=>Math.max(0,Math.floor(Number(v)||0));
+ const level=rows.slice().sort((a,b)=>b.level-a.level).slice(0,20).map(r=>({name:clean(r.name,20),race:clean(r.race,12),level:r.level}));
+ const week=rows.filter(r=>r.wk&&r.wk.w===wid).map(r=>{const k=n0(r.wk.kills),b=n0(r.wk.boss),c=n0(r.wk.coop),w=n0(r.wk.wb);return {name:clean(r.name,20),race:clean(r.race,12),score:k+25*b+4*c+100*w,kills:k,boss:b,coop:c,wb:w}}).sort((a,b)=>b.score-a.score).slice(0,20);
+ return rkCache={t:Date.now(),d:{wid,level,week}},rkCache.d;
+}
+function handle(p,m){
+ switch(m.t){
+ case "st":
+  p.region=clean(m.region,24);p.x=num(m.x,-10,500,0);p.y=num(m.y,-10,500,0);p.face=num(m.face,-10,10,0);
+  p.hp=num(m.hp,0,1e7,1);p.mhp=num(m.mhp,1,1e7,1);p.tool=clean(m.tool,10);p.level=num(m.level,1,999,1);
+  inRoom(p,o=>o.c.send({t:"st",id:p.id,region:p.region,x:p.x,y:p.y,face:p.face,hp:p.hp,mhp:p.mhp,tool:p.tool,level:p.level,mv:m.mv?1:0,sw:m.sw?1:0}));
+  break;
+ case "mdmg":mdmg(p,m);break;
+ case "pvp":{
+  if(m.on&&(p.level<=NEWBIE_LV||SAFE_REGIONS.includes(p.region))){p.pvp=false;p.c.send({t:"pv",id:p.id,on:0});p.c.send({t:"cmsg",msg:"Proteção de novato / zona segura: o PvP não pode ser ligado agora."});break}
+  p.pvp=!!m.on;
+  const o={t:"pv",id:p.id,on:p.pvp?1:0};p.c.send(o);inRoom(p,q=>q.c.send(o));break;
+ }
+ case "hit":{
+  const q=players.get(Number(m.to)),now=Date.now();
+  if(!q||q===p||q.room!==p.room)return;
+  p.tok=Math.min(20,(p.tok===undefined?20:p.tok)+((now-(p.tokT||now))/1000)*14);p.tokT=now;
+  if(p.tok<1)return;p.tok-=1;
+  if(!p.pvp||!q.pvp||p.region!==q.region||SAFE_REGIONS.includes(p.region))return;
+  if(p.level<=NEWBIE_LV||q.level<=NEWBIE_LV)return;
+  if(sameCrew(p,q)||(q.prot||0)>now||(p.prot||0)>now)return;
+  if(Math.hypot(p.x-q.x,p.y-q.y)>14)return;
+  const dmg=Math.floor(num(m.dmg,1,1e7,1));
+  const cap=Math.max(1,Math.floor(q.mhp*.5));
+  q.lastHit={id:p.id,t:now};
+  q.c.send({t:"phit",from:p.id,name:p.name,dmg:Math.min(dmg,cap)});
+  break;
+ }
+ case "pdie":{
+  const lh=p.lastHit,now=Date.now();
+  if((p.prot||0)>now)return;
+  p.prot=now+4000;
+  const k=lh&&now-lh.t<10000?players.get(lh.id):null;p.lastHit=null;p.streak=0;
+  if(!k||k.room!==p.room)return;
+  k.streak=(k.streak||0)+1;k.kills=(k.kills||0)+1;
+  const gold=Math.min(100000,Math.floor(num(m.lost,0,1e9,0)/2))+k.streak*20;
+  const o={t:"pk",killer:k.id,kname:k.name,victim:p.id,vname:p.name,streak:k.streak};
+  p.c.send(o);players.forEach(q=>{if(q.room===p.room&&q!==p)q.c.send(o)});
+  k.c.send({t:"bounty",gold,streak:k.streak});
+  break;
+ }
+ case "cnew":{
+  if(p.crew)return p.c.send({t:"cmsg",msg:"Você já está em uma tripulação."});
+  const name=clean(m.name,16).trim();if(name.length<2)return p.c.send({t:"cmsg",msg:"Nome muito curto."});
+  const tag=clean(m.tag||name,4).replace(/\s/g,"").toUpperCase()||name.slice(0,3).toUpperCase();
+  const c={id:nextCrew++,name,tag,leader:p.id,members:new Set([p.id])};
+  crews.set(c.id,c);p.crew=c.id;crewPush(c);crewTagAll(p);
+  p.c.send({t:"cmsg",msg:"Tripulação "+name+" ["+tag+"] criada!"});break;
+ }
+ case "cinv":{
+  const c=p.crew&&crews.get(p.crew);if(!c)return;
+  if(c.leader!==p.id)return p.c.send({t:"cmsg",msg:"Só o capitão convida."});
+  const q=players.get(Number(m.to));if(!q||q===p||q.room!==p.room||q.crew)return p.c.send({t:"cmsg",msg:"Jogador indisponível."});
+  if(c.members.size>=MAX_CREW)return p.c.send({t:"cmsg",msg:"Tripulação cheia ("+MAX_CREW+")."});
+  q.cinv=q.cinv||{};q.cinv[p.id]=c.id;
+  q.c.send({t:"cinv",from:p.id,name:p.name,crew:c.name,tag:c.tag});p.c.send({t:"cmsg",msg:"Convite enviado a "+q.name+"."});break;
+ }
+ case "cacc":{
+  const from=Number(m.from),cid=p.cinv&&p.cinv[from];p.cinv={};
+  const c=crews.get(cid);if(!c||p.crew)return p.c.send({t:"cmsg",msg:"Convite expirou."});
+  if(c.members.size>=MAX_CREW)return p.c.send({t:"cmsg",msg:"Tripulação cheia."});
+  c.members.add(p.id);p.crew=c.id;
+  c.members.forEach(i=>sendTo(i,{t:"cmsg",msg:p.name+" entrou na tripulação!"}));crewPush(c);crewTagAll(p);break;
+ }
+ case "cdec":{if(p.cinv)delete p.cinv[Number(m.from)];sendTo(Number(m.from),{t:"cmsg",msg:p.name+" recusou o convite."});break}
+ case "cleave":crewLeave(p);break;
+ case "ckick":{
+  const c=p.crew&&crews.get(p.crew);if(!c||c.leader!==p.id)return;
+  const q=players.get(Number(m.id));if(!q||q===p||q.crew!==c.id)return;
+  crewLeave(q,q.name+" foi expulso da tripulação.");break;
+ }
+ case "cchat":{
+  const c=p.crew&&crews.get(p.crew);if(!c)return;
+  const msg=clean(m.msg,200).trim();if(!msg)return;
+  c.members.forEach(i=>sendTo(i,{t:"cchat",id:p.id,name:p.name,msg}));break;
+ }
+ case "chat":{
+  const msg=clean(m.msg,200).trim();if(!msg)return;
+  const o={t:"chat",id:p.id,name:p.name,msg};
+  p.c.send(o);inRoom(p,q=>q.c.send(o));break;
+ }
+ case "treq":{
+  const q=players.get(Number(m.to));if(!q||q===p||q.room!==p.room||p.trade||q.trade)return p.c.send({t:"tmsg",msg:"Jogador indisponível para troca."});
+  q.c.send({t:"treq",from:p.id,name:p.name});p.c.send({t:"tmsg",msg:"Convite de troca enviado a "+q.name+"."});break;
+ }
+ case "tacc":{
+  const q=players.get(Number(m.from));if(!q||q.room!==p.room||p.trade||q.trade)return;
+  const tid=nextId++;const t={a:q.id,b:p.id,off:{[q.id]:{items:[],gold:0},[p.id]:{items:[],gold:0}},lock:{[q.id]:false,[p.id]:false},conf:{[q.id]:false,[p.id]:false}};
+  trades.set(tid,t);p.trade=q.trade=tid;
+  q.c.send({t:"tstart",with:p.id,name:p.name});p.c.send({t:"tstart",with:q.id,name:q.name});break;
+ }
+ case "tdec":{sendTo(Number(m.from),{t:"tmsg",msg:p.name+" recusou a troca."});break}
+ case "toff":{
+  const t=trades.get(p.trade);if(!t)return;const o=validOffer(m);if(!o)return;
+  t.off[p.id]=o;t.lock[t.a]=t.lock[t.b]=false;t.conf[t.a]=t.conf[t.b]=false;
+  const other=p.id===t.a?t.b:t.a;
+  sendTo(other,{t:"toff",items:o.items,gold:o.gold});
+  sendTo(t.a,{t:"tlk",lock:t.lock[t.a],other:t.lock[t.b]});sendTo(t.b,{t:"tlk",lock:t.lock[t.b],other:t.lock[t.a]});break;
+ }
+ case "tlock":{
+  const t=trades.get(p.trade);if(!t)return;t.lock[p.id]=!!m.v;t.conf[t.a]=t.conf[t.b]=false;
+  sendTo(t.a,{t:"tlk",lock:t.lock[t.a],other:t.lock[t.b]});sendTo(t.b,{t:"tlk",lock:t.lock[t.b],other:t.lock[t.a]});break;
+ }
+ case "tconf":{
+  const t=trades.get(p.trade);if(!t||!(t.lock[t.a]&&t.lock[t.b]))return;
+  t.conf[p.id]=true;
+  if(t.conf[t.a]&&t.conf[t.b]){
+   const tid=p.trade;
+   sendTo(t.a,{t:"tdone",tid,give:t.off[t.a],get:t.off[t.b]});sendTo(t.b,{t:"tdone",tid,give:t.off[t.b],get:t.off[t.a]});
+   [t.a,t.b].forEach(id=>{const q=players.get(id);if(q)q.trade=null});trades.delete(tid);
+  }else sendTo(p.id===t.a?t.b:t.a,{t:"tmsg",msg:p.name+" confirmou a troca."});
+  break;
+ }
+ case "tx":if(p.trade)endTrade(p.trade,p.name+" cancelou a troca.");break;
+ }
+}
+
+/* ---------- contas + saves na nuvem (Neon/Postgres) ou em arquivo ---------- */
+let pool=null;
+const FILE=path.join(process.env.DATA_DIR||__dirname,"saves.json");
+let mem={users:{},saves:{},secret:""};
+try{const d=JSON.parse(fs.readFileSync(FILE,"utf8"));if(d&&d.users&&d.saves)mem=Object.assign(mem,d)}catch(e){}
+function persistFile(){try{fs.writeFileSync(FILE,JSON.stringify(mem))}catch(e){}}
+let SECRET=process.env.SECRET||"";
+async function initDb(){
+ if(process.env.DATABASE_URL){
+  try{
+   const {Pool}=require("pg");
+   pool=new Pool({connectionString:process.env.DATABASE_URL,ssl:{rejectUnauthorized:false},max:3});
+   await pool.query("CREATE TABLE IF NOT EXISTS users (username text PRIMARY KEY, salt text NOT NULL, hash text NOT NULL, created_at timestamptz NOT NULL DEFAULT now())");
+   await pool.query("CREATE TABLE IF NOT EXISTS game_saves (owner text NOT NULL, id text NOT NULL, name text NOT NULL, level int NOT NULL DEFAULT 1, data jsonb NOT NULL, updated_at timestamptz NOT NULL DEFAULT now(), PRIMARY KEY(owner,id))");
+   console.log("💾 Contas e saves no Neon/Postgres.");
+  }catch(e){console.log("⚠️ Banco indisponível, usando arquivo:",e.message);pool=null}
+ }else console.log("💾 Contas e saves em arquivo (defina DATABASE_URL para usar o Neon).");
+ if(!SECRET){
+  if(process.env.DATABASE_URL)SECRET=crypto.createHash("sha256").update("lsm|"+process.env.DATABASE_URL).digest("hex");
+  else{if(!mem.secret){mem.secret=crypto.randomBytes(32).toString("hex");persistFile()}SECRET=mem.secret}
+ }
+}
+const hits=new Map(),tries=new Map();
+function rate(map,ip,max){const n=Date.now(),a=(map.get(ip)||[]).filter(t=>n-t<60000);a.push(n);map.set(ip,a);return a.length>max}
+function readBody(req,max){return new Promise((ok,no)=>{let n=0;const c=[];req.on("data",d=>{n+=d.length;if(n>max){no(new Error("grande"));req.destroy();return}c.push(d)});req.on("end",()=>ok(Buffer.concat(c).toString("utf8")));req.on("error",no)})}
+function sendJson(res,code,o){res.writeHead(code,{"Content-Type":"application/json; charset=utf-8","Cache-Control":"no-store"});res.end(JSON.stringify(o))}
+const hashPw=(p,salt)=>crypto.scryptSync(p,salt,32).toString("hex");
+function sign(user){const exp=Date.now()+30*864e5,pl=user+"."+exp;return pl+"."+crypto.createHmac("sha256",SECRET).update(pl).digest("hex")}
+function verify(tok){
+ const p=String(tok||"").split(".");if(p.length!==3)return null;
+ const good=crypto.createHmac("sha256",SECRET).update(p[0]+"."+p[1]).digest("hex");
+ try{if(!crypto.timingSafeEqual(Buffer.from(good),Buffer.from(p[2])))return null}catch(e){return null}
+ return Number(p[1])>Date.now()&&/^[a-z0-9_]{3,20}$/.test(p[0])?p[0]:null;
+}
+async function getUser(u){return pool?(await pool.query("SELECT username,salt,hash FROM users WHERE username=$1",[u])).rows[0]:mem.users[u]}
+async function addUser(u,salt,hash){
+ if(pool){const r=await pool.query("INSERT INTO users(username,salt,hash) VALUES($1,$2,$3) ON CONFLICT DO NOTHING",[u,salt,hash]);return r.rowCount===1}
+ if(mem.users[u])return false;mem.users[u]={username:u,salt,hash};persistFile();return true;
+}
+async function apiMain(req,res){
+ try{
+  const ip=String(req.headers["x-forwarded-for"]||req.socket.remoteAddress||"").split(",")[0].trim();
+  if(rate(hits,ip,120))return sendJson(res,429,{ok:false,error:"Muitas requisições"});
+  const u=req.url.split("?")[0],parts=u.split("/").filter(Boolean),route=parts[1],id=parts[2]?decodeURIComponent(parts[2]):null;
+  if(req.method==="POST"&&(route==="register"||route==="login")){
+   if(rate(tries,ip,15))return sendJson(res,429,{ok:false,error:"Muitas tentativas. Espere 1 minuto."});
+   const b=JSON.parse(await readBody(req,5e3)||"{}"),user=String(b.user||"").trim().toLowerCase(),pass=String(b.pass||"");
+   if(!/^[a-z0-9_]{3,20}$/.test(user))return sendJson(res,400,{ok:false,error:"Usuário: 3 a 20 letras minúsculas, números ou _"});
+   if(pass.length<6||pass.length>64)return sendJson(res,400,{ok:false,error:"A senha deve ter de 6 a 64 caracteres"});
+   if(route==="register"){
+    const salt=crypto.randomBytes(16).toString("hex");
+    if(!await addUser(user,salt,hashPw(pass,salt)))return sendJson(res,409,{ok:false,error:"Esse usuário já existe"});
+    return sendJson(res,200,{ok:true,user,token:sign(user)});
+   }
+   const row=await getUser(user);
+   let ok=false;if(row){try{ok=crypto.timingSafeEqual(Buffer.from(hashPw(pass,row.salt),"hex"),Buffer.from(row.hash,"hex"))}catch(e){}}
+   else hashPw(pass,"0000000000000000");
+   if(!ok)return sendJson(res,401,{ok:false,error:"Usuário ou senha incorretos"});
+   return sendJson(res,200,{ok:true,user,token:sign(user)});
+  }
+  if(route==="ranking"&&req.method==="GET")return sendJson(res,200,await ranking());
+  const owner=verify((req.headers.authorization||"").replace(/^Bearer\s+/i,""));
+  if(route==="me")return owner?sendJson(res,200,{ok:true,user:owner}):sendJson(res,401,{ok:false,error:"Sessão expirada"});
+  if(route!=="saves")return sendJson(res,404,{ok:false,error:"rota"});
+  if(!owner)return sendJson(res,401,{ok:false,error:"Faça login"});
+  if(req.method==="GET"&&!id){
+   if(pool){const r=await pool.query("SELECT id,name,level FROM game_saves WHERE owner=$1 ORDER BY updated_at DESC LIMIT 20",[owner]);return sendJson(res,200,{saves:r.rows})}
+   return sendJson(res,200,{saves:Object.values(mem.saves).filter(x=>x.owner===owner).sort((a,b)=>b.t-a.t).slice(0,20).map(x=>({id:x.id,name:x.name,level:x.level}))});
+  }
+  if(req.method==="GET"&&id){
+   if(!/^[a-z0-9_-]{1,40}$/.test(id))return sendJson(res,400,{ok:false,error:"id inválido"});
+   if(pool){const r=await pool.query("SELECT data FROM game_saves WHERE owner=$1 AND id=$2",[owner,id]);if(!r.rows.length)return sendJson(res,404,{ok:false,error:"não encontrado"});return sendJson(res,200,{ok:true,data:r.rows[0].data})}
+   const s=mem.saves[owner+":"+id];return s?sendJson(res,200,{ok:true,data:s.data}):sendJson(res,404,{ok:false,error:"não encontrado"});
+  }
+  if(req.method==="POST"&&!id){
+   const b=JSON.parse(await readBody(req,3e6)||"{}");
+   const sid=String(b.id||""),name=clean(b.name,40)||"Pirata";
+   if(!/^[a-z0-9_-]{1,40}$/.test(sid))return sendJson(res,400,{ok:false,error:"id inválido"});
+   if(!b.data||typeof b.data!=="object"||!b.data.P||typeof b.data.P!=="object")return sendJson(res,400,{ok:false,error:"save inválido"});
+   const level=Math.floor(num(b.data.P.level,1,99999,1));
+   if(pool){
+    const ex=await pool.query("SELECT 1 FROM game_saves WHERE owner=$1 AND id=$2",[owner,sid]);
+    if(!ex.rows.length){const c=await pool.query("SELECT count(*)::int AS n FROM game_saves WHERE owner=$1",[owner]);if(c.rows[0].n>=10)return sendJson(res,400,{ok:false,error:"Limite de 10 personagens por conta"})}
+    await pool.query("INSERT INTO game_saves(owner,id,name,level,data,updated_at) VALUES($1,$2,$3,$4,$5,now()) ON CONFLICT (owner,id) DO UPDATE SET name=$3,level=$4,data=$5,updated_at=now()",[owner,sid,name,level,JSON.stringify(b.data)]);
+   }else{
+    const mine=Object.values(mem.saves).filter(x=>x.owner===owner);
+    if(!mem.saves[owner+":"+sid]&&mine.length>=10)return sendJson(res,400,{ok:false,error:"Limite de 10 personagens por conta"});
+    mem.saves[owner+":"+sid]={owner,id:sid,name,level,data:b.data,t:Date.now()};persistFile();
+   }
+   return sendJson(res,200,{ok:true});
+  }
+  sendJson(res,404,{ok:false,error:"rota"});
+ }catch(e){console.log("api erro:",e.message);sendJson(res,500,{ok:false,error:"erro no servidor"})}
+}
+
+/* ---------- HTTP + upgrade ---------- */
+function sendFile(res,file,fallback){
+ fs.readFile(file,(e,d)=>{
+  if(e){if(fallback)return sendFile(res,fallback);res.writeHead(404,{"Content-Type":"text/plain; charset=utf-8"});res.end("Arquivo não encontrado: "+path.basename(file));return}
+  res.writeHead(200,{"Content-Type":"text/html; charset=utf-8","Cache-Control":"no-cache"});res.end(d);
+ });
+}
+const server=http.createServer((req,res)=>{
+ const u=req.url.split("?")[0];
+ if(u==="/"||u==="/index.html"){sendFile(res,SITE,HTML)}
+ else if(u==="/jogo"||u==="/jogo/"){sendFile(res,HTML)}
+ else if(u==="/wiki"||u==="/wiki/"){sendFile(res,WIKI)}
+ else if(u.startsWith("/api/")){apiMain(req,res)}
+ else if(u==="/status"){
+  res.writeHead(200,{"Content-Type":"application/json"});res.end(JSON.stringify({online:players.size,max:MAX_PLAYERS,crews:crews.size,wb:WB.on?WB.name:null,pvp:[...players.values()].filter(p=>p.pvp).length}));}
+ else{res.writeHead(404);res.end()}
+});
+server.on("upgrade",(req,sock)=>{
+ const key=req.headers["sec-websocket-key"];
+ if(!key||String(req.headers.upgrade).toLowerCase()!=="websocket"){sock.destroy();return}
+ if(players.size>=MAX_PLAYERS){sock.write("HTTP/1.1 503 Service Unavailable\r\n\r\n");sock.destroy();return}
+ const acc=crypto.createHash("sha1").update(key+GUID).digest("base64");
+ sock.write("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: "+acc+"\r\n\r\n");
+ const c=new Conn(sock);let me=null;
+ c.onmsg=m=>{
+  if(!me){
+   if(m.t!=="join")return;
+   me={id:nextId++,c,room:clean(m.room,16)||"mar",name:clean(m.name,14)||"Pirata",race:clean(m.race,12),tool:clean(m.tool,10)||"melee",level:num(m.level,1,999,1),
+       region:clean(m.region,24)||"village",x:0,y:0,face:0,hp:1,mhp:1,trade:null,pvp:false,crew:0,cinv:{},streak:0};
+   players.set(me.id,me);
+   const list=[];inRoom(me,o=>list.push(pub(o)));
+   c.send({t:"hello",id:me.id,room:me.room,players:list});
+   if(WB.on)c.send(wbInfo());
+   inRoom(me,o=>o.c.send({t:"join",p:pub(me)}));
+   console.log("+",me.name,"(#"+me.id+") sala",me.room,"—",players.size,"online");
+   return;
+  }
+  handle(me,m);
+ };
+ c.onclose=()=>{
+  if(!me)return;
+  if(me.crew)crewLeave(me,me.name+" saiu do jogo.");
+  if(me.trade)endTrade(me.trade,me.name+" saiu do jogo.");
+  players.delete(me.id);inRoom(me,o=>o.c.send({t:"leave",id:me.id}));
+  console.log("-",me.name,"—",players.size,"online");
+ };
+});
+initDb().then(()=>server.listen(PORT,()=>{
+ console.log("⚓ Lenda dos Sete Mares — servidor no ar na porta "+PORT);
+ console.log("   Neste PC:      http://localhost:"+PORT);
+ Object.values(os.networkInterfaces()).flat().filter(i=>i&&i.family==="IPv4"&&!i.internal).forEach(i=>console.log("   Na sua rede:   http://"+i.address+":"+PORT+"   (amigos na mesma rede/VPN)"));
+ console.log("   Cada um abre esse endereço no navegador e usa a aba 👥 Jogadores → Conectar.");
+}));
