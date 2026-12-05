@@ -52,6 +52,10 @@ class Conn{
 
 /* ---------- salas, jogadores, trocas ---------- */
 const players=new Map(); // id -> {id,c,room,name,race,tool,level,region,x,y,face,hp,mhp,trade}
+const ADMINS=new Set((process.env.ADMINS||"admin,grok,mod,lenda").toLowerCase().split(",").map(s=>s.trim()));
+const banned=new Set();
+function isAdmin(p){return ADMINS.has((p.user||"").toLowerCase())||ADMINS.has((p.name||"").toLowerCase());}
+function findByName(name){name=String(name||"").toLowerCase();for(const q of players.values())if(q.name.toLowerCase()===name)return q;return null;}
 let nextId=1;
 const trades=new Map();  // tid -> sessão
 const clean=(s,n)=>String(s==null?"":s).replace(/[<>&"'`]/g,"").slice(0,n);
@@ -359,6 +363,7 @@ function handle(p,m){
   c.members.forEach(i=>sendTo(i,{t:"cchat",id:p.id,name:p.name,msg}));break;
  }
  case "chat":{
+  if(p.muted){p.c.send({t:"cmsg",msg:"🔇 Você está silenciado."});break;}
   const msg=clean(m.msg,200).trim();if(!msg)return;
   const o={t:"chat",id:p.id,name:p.name,msg};
   p.c.send(o);inRoom(p,q=>q.c.send(o));break;
@@ -396,6 +401,119 @@ function handle(p,m){
   break;
  }
  case "tx":if(p.trade)endTrade(p.trade,p.name+" cancelou a troca.");break;
+case "cmd":{
+  if(!isAdmin(p)){p.c.send({t:"cmsg",msg:"⛔ Comando só para administradores."});break;}
+  const raw=String(m.raw||"").trim(),parts=raw.split(/\s+/),cmd=(parts[0]||"").toLowerCase().replace(/^\//,""),args=parts.slice(1);
+  const target=args[0]?findByName(args[0]):null;
+  switch(cmd){
+  case "kick":
+    if(!target){p.c.send({t:"cmsg",msg:"Uso: /kick Nick [motivo]"});break;}
+    const why=args.slice(1).join(" ")||"Expulso por administrador";
+    target.c.send({t:"cmsg",msg:"🚫 Você foi expulso: "+why});
+    setTimeout(()=>target.c.close(),200);
+    inRoom(target,q=>q.c.send({t:"cmsg",msg:"🚫 "+target.name+" foi expulso. ("+why+")"}));
+    p.c.send({t:"cmsg",msg:"✅ Expulso: "+target.name});
+    break;
+  case "ban":
+    if(!target){p.c.send({t:"cmsg",msg:"Uso: /ban Nick"});break;}
+    banned.add(target.name.toLowerCase());
+    if(target.user)banned.add(target.user.toLowerCase());
+    target.c.send({t:"cmsg",msg:"🚫 Você foi banido."});
+    setTimeout(()=>target.c.close(),200);
+    p.c.send({t:"cmsg",msg:"✅ Banido: "+target.name});
+    break;
+  case "freeze":
+    if(!target){p.c.send({t:"cmsg",msg:"Uso: /freeze Nick"});break;}
+    target.frozen=!target.frozen;
+    target.c.send({t:"admin",what:"freeze",on:!!target.frozen});
+    p.c.send({t:"cmsg",msg:"✅ "+(target.frozen?"Congelado":"Descongelado")+": "+target.name});
+    break;
+  case "mute":
+    if(!target){p.c.send({t:"cmsg",msg:"Uso: /mute Nick"});break;}
+    target.muted=!target.muted;
+    target.c.send({t:"admin",what:"mute",on:!!target.muted});
+    p.c.send({t:"cmsg",msg:"✅ "+(target.muted?"Silenciado":"Desmutado")+": "+target.name});
+    break;
+  case "tp":
+    if(args.length===1&&target){
+      p.c.send({t:"admin",what:"tp",x:target.x,y:target.y,region:target.region});
+      p.c.send({t:"cmsg",msg:"✅ Teleportado para "+target.name});
+    }else if(args.length===2){
+      const t2=findByName(args[1]);
+      if(target&&t2){target.c.send({t:"admin",what:"tp",x:t2.x,y:t2.y,region:t2.region});p.c.send({t:"cmsg",msg:"✅ "+target.name+" teleportado para "+t2.name});}
+      else p.c.send({t:"cmsg",msg:"Uso: /tp Nick ou /tp Nick1 Nick2"});
+    }else p.c.send({t:"cmsg",msg:"Uso: /tp Nick ou /tp Nick1 Nick2"});
+    break;
+  case "fly":case "noclip":
+    p.c.send({t:"admin",what:"noclip"});
+    p.c.send({t:"cmsg",msg:"✅ Noclip/fly alternado"});
+    break;
+  case "speed":
+    const spd=Number(args[0])||1;
+    p.c.send({t:"admin",what:"speed",v:spd});
+    p.c.send({t:"cmsg",msg:"✅ Velocidade: "+spd+"x"});
+    break;
+  case "god":
+    p.c.send({t:"admin",what:"god"});
+    p.c.send({t:"cmsg",msg:"✅ Modo Deus alternado"});
+    break;
+  case "heal":case "revive":
+    const who=target||p;
+    who.c.send({t:"admin",what:"heal"});
+    p.c.send({t:"cmsg",msg:"✅ Curado: "+who.name});
+    break;
+  case "give":{
+    // /give [Nick] item [qtd]  ou  /give item [qtd] (para si)
+    let tgt = p, item, qty = 1, rest;
+    if(args[0] && findByName(args[0])){
+      tgt = findByName(args[0]);
+      item = args[1];
+      qty = Number(args[2]) || 1;
+      rest = args.slice(3);
+    } else {
+      item = args[0];
+      qty = Number(args[1]) || 1;
+      rest = args.slice(2);
+    }
+    if(!item){p.c.send({t:"cmsg",msg:"Uso: /give [Nick] item [qtd]  (ex: /give bomba 1 ou /give gold 5000)"});break;}
+    tgt.c.send({t:"admin",what:"give",item:String(item),qty:qty,extra:rest.join(" ")});
+    p.c.send({t:"cmsg",msg:"✅ Deu "+qty+"x "+item+" para "+tgt.name});
+    break;
+  }
+  case "set":{
+    // /set level 50   ou  /set level Nick 50
+    if(args.length < 2){p.c.send({t:"cmsg",msg:"Uso: /set level [Nick] valor  |  /set gold [Nick] valor"});break;}
+    const key = args[0].toLowerCase();
+    let tgt = p, val;
+    if(args.length >= 3 && findByName(args[1])){
+      tgt = findByName(args[1]);
+      val = args[2];
+    } else {
+      val = args[1];
+    }
+    tgt.c.send({t:"admin",what:"set",key,val});
+    p.c.send({t:"cmsg",msg:"✅ Set "+key+" = "+val+" em "+tgt.name});
+    break;
+  }
+  case "time":
+    const tm=args.slice(1).join(" ")||"day";
+    players.forEach(q=>q.c.send({t:"admin",what:"time",v:tm}));
+    p.c.send({t:"cmsg",msg:"✅ Horário: "+tm});
+    break;
+  case "weather":
+    const wx=args[0]||"clear";
+    players.forEach(q=>q.c.send({t:"admin",what:"weather",v:wx}));
+    p.c.send({t:"cmsg",msg:"✅ Clima: "+wx});
+    break;
+  case "announce":case "say":
+    const msg=args.join(" ")||"Anúncio";
+    players.forEach(q=>q.c.send({t:"announce",msg}));
+    break;
+  default:
+    p.c.send({t:"cmsg",msg:"Comandos: kick ban freeze mute tp noclip speed god heal give set time weather announce"});
+  }
+  break;
+}
  }
 }
 
@@ -522,6 +640,7 @@ server.on("upgrade",(req,sock)=>{
  const c=new Conn(sock);let me=null;
  c.onmsg=m=>{
   if(!me){
+   if(banned.has(me.name.toLowerCase())||(me.user&&banned.has(me.user.toLowerCase()))){c.send({t:"cmsg",msg:"🚫 Você está banido deste servidor."});c.close();return;}
    if(m.t!=="join")return;
    me={id:nextId++,c,room:clean(m.room,16)||"mar",name:clean(m.name,14)||"Pirata",race:clean(m.race,12),tool:clean(m.tool,10)||"melee",level:num(m.level,1,999,1),
        region:clean(m.region,24)||"village",x:0,y:0,face:0,hp:1,mhp:1,trade:null,pvp:false,crew:0,cinv:{},streak:0,user:verify(m.tok)||""};
