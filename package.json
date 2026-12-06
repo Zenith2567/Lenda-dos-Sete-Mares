@@ -1,6 +1,6 @@
 {
   "name": "lenda-dos-sete-mares",
-  "version": "23.0.0",
+  "version": "24.0.0",
   "private": true,
   "description": "Servidor multiplayer (PvP, tripulações, troca, saves na nuvem) de Lenda dos Sete Mares",
   "main": "servidor.js",
