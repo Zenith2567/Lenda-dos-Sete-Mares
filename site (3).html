@@ -1,0 +1,36 @@
+<!doctype html><html lang='pt-BR'><head><meta charset='utf-8'><meta name='viewport' content='width=device-width,initial-scale=1'><title>Lenda dos Sete Mares</title><style>
+:root{--bg:#0b1624;--card:#12243a;--ink:#e8f0fa;--mut:#8fa6c2;--acc:#ffd24a;--line:#22405f}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.55 system-ui,Segoe UI,sans-serif}
+a{color:var(--acc)}header{padding:28px 16px;text-align:center;background:linear-gradient(#10304f,#0b1624)}
+h1{margin:0;font-size:30px}h2{margin:34px 0 10px;border-bottom:2px solid var(--line);padding-bottom:6px;color:var(--acc)}
+.wrap{max-width:980px;margin:auto;padding:0 16px 60px}nav{display:flex;flex-wrap:wrap;gap:6px;justify-content:center;margin-top:14px}
+nav a{background:var(--card);border:1px solid var(--line);padding:4px 10px;border-radius:14px;text-decoration:none;font-size:14px;color:var(--ink)}
+table{width:100%;border-collapse:collapse;margin:8px 0;font-size:14px;display:block;overflow-x:auto}th,td{border:1px solid var(--line);padding:6px 8px;text-align:left}th{background:var(--card)}
+.card{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:10px 14px;margin:8px 0}.pill{background:#3a2a5a;border-radius:8px;padding:1px 7px;font-size:12px}
+.warn{border-left:4px solid #ff8a2a;background:#2a1c10}kbd{background:#1c3250;border:1px solid var(--line);border-bottom-width:2px;border-radius:4px;padding:0 6px;font-size:13px}
+</style><style>.hero{padding:70px 16px;text-align:center}.rktabs{display:flex;gap:6px;flex-wrap:wrap;margin:8px 0}.rktabs button{background:var(--card);color:var(--ink);border:1px solid #0004;border-radius:20px;padding:7px 16px;font-weight:600;cursor:pointer}.rktabs button.on{background:var(--acc);color:#222}table.rkt{width:100%;border-collapse:collapse;margin-top:8px}table.rkt th,table.rkt td{padding:6px 8px;text-align:left;border-bottom:1px solid #ffffff14}table.rkt tr.top td{font-weight:700}.small{font-size:13px}.btn{display:inline-block;margin:8px;padding:14px 30px;border-radius:30px;background:var(--acc);color:#222;font-weight:700;text-decoration:none}.btn.alt{background:var(--card);color:var(--ink);border:1px solid var(--line)}</style></head><body>
+<div class='hero'><h1 style='font-size:44px'>⚓ Lenda dos Sete Mares</h1><p style='color:var(--mut)'>RPG de piratas no navegador: explore ilhas, enfrente chefes, monte sua tripulação e duele com outros jogadores.</p>
+<a class='btn' href='/jogo'>▶ Jogar</a><a class='btn alt' href='/wiki'>📖 Wiki</a><p id='on' style='color:var(--mut)'></p></div>
+<div class='wrap'><h2>Como jogar com amigos</h2><ol><li>Clique em Jogar e crie sua conta.</li><li>Abra o painel de jogadores (<kbd>P</kbd>) e conecte ao servidor.</li><li>Convide amigos para sua tripulação; ligue o PvP com <kbd>O</kbd> fora da vila (nível 6+).</li></ol>
+<p>Funciona no PC e no celular.</p><h2>🏆 Rankings</h2><div class='rktabs' id='rkt'></div><div id='rk' style='color:var(--mut)'>Carregando...</div><p id='rkn' style='color:var(--mut);font-size:13px'></p></div>
+<script>var RK=null,TAB='level';
+function E(s){return String(s==null?'':s).replace(/[&<>"']/g,function(c){return{'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]})}
+function lf(ms){ms=Math.max(0,ms);var d=Math.floor(ms/864e5),h=Math.floor(ms%864e5/36e5);return d+'d '+h+'h'}
+function tbl(h,rows){if(!rows.length)return '<p>Ainda sem dados.</p>';return '<table class="rkt"><tr>'+h.map(function(x){return '<th>'+x+'</th>'}).join('')+'</tr>'+rows.map(function(r,i){return '<tr class="'+(i<3?'top':'')+'"><td>'+(i<3?['🥇','🥈','🥉'][i]:i+1)+'</td>'+r.map(function(c){return '<td>'+c+'</td>'}).join('')+'</tr>'}).join('')+'</table>'}
+var TABS=[['level','Nível'],['week','Semana'],['tower','Torre'],['arena','Arena'],['ach','Conquistas']];
+var VIEW={
+ level:function(j){return tbl(['#','Jogador','Raça','Nível'],(j.level||[]).map(function(x){return [E(x.name),E(x.race),x.level]}))},
+ week:function(j){return tbl(['#','Jogador','Pontos','Abates','Chefes'],(j.week||[]).map(function(x){return [E(x.name),x.score,x.kills,x.boss]}))},
+ tower:function(j){var t=j.tower||{top:[],all:[]};return '<p>🗼 Ranking da semana · reinicia em <b>'+lf(t.left)+'</b></p>'+tbl(['#','Jogador','Andar'],t.top.map(function(x){return [E(x.name),x.floor]}))+'<p style="margin-top:14px">🏯 Recorde de todos os tempos</p>'+tbl(['#','Jogador','Andar'],t.all.map(function(x){return [E(x.name),x.floor]}))},
+ arena:function(j){var a=j.arena||{top:[],tiers:[]};return '<p>⚔️ Temporada <b>'+a.season+'</b> · termina em <b>'+lf(a.left)+'</b></p><p class="small">'+a.tiers.map(function(t){return t[1]+' '+t[0]+' '+t[2]+'+'}).join(' · ')+'</p>'+tbl(['#','Jogador','Liga','Elo','V/D'],a.top.map(function(x){var t=a.tiers[x.tier]||['','',0];return [E(x.name),t[1]+' '+t[0],x.elo,x.w+'/'+x.l]}))},
+ ach:function(j){return '<p>🎖️ Quem resgatou mais conquistas</p>'+tbl(['#','Jogador','Nível','Conquistas'],(j.ach||[]).map(function(x){return [E(x.name),x.level,x.n]}))}
+};
+function draw(){
+ var tb=document.getElementById('rkt');tb.innerHTML=TABS.map(function(t){return '<button class="'+(t[0]===TAB?'on':'')+'" data-t="'+t[0]+'">'+t[1]+'</button>'}).join('');
+ Array.prototype.forEach.call(tb.querySelectorAll('button'),function(b){b.onclick=function(){TAB=b.getAttribute('data-t');draw()}});
+ document.getElementById('rk').innerHTML=RK?VIEW[TAB](RK):'Carregando...';
+}
+function load(){fetch('/api/ranking').then(function(r){return r.json()}).then(function(j){RK=j;draw();document.getElementById('rkn').textContent='Atualizado às '+new Date().toLocaleTimeString('pt-BR')+' · os dados de nível e conquistas atualizam a cada minuto.'}).catch(function(){document.getElementById('rk').textContent='Não foi possível carregar o ranking agora.'})}
+draw();load();setInterval(load,60000);
+fetch('/status').then(function(r){return r.json()}).then(function(j){var n=j.players!=null?j.players:j.online;if(n!=null)document.getElementById('on').textContent='🟢 '+n+' jogador(es) online'+(j.wb?' • 🌩️ Chefe mundial: '+j.wb:'')}).catch(function(){});
+</script></body></html>
